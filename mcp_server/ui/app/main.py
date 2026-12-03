@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
 from collections.abc import Awaitable, Callable
+from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -16,6 +18,7 @@ from starlette.concurrency import run_in_threadpool
 
 from . import domain, ops
 from .auth import COOKIE_NAME, Authenticator, csrf_ok
+from .backup import BackupService, load_backup_settings
 from .config import Settings, load_settings
 from .graph import GraphStore
 from .mcp_client import RememberError
@@ -69,6 +72,8 @@ def create_app(
     settings: Settings | None = None,
     store: GraphStore | None = None,
     remember_fn: RememberFn | None = None,
+    backup: BackupService | None = None,
+    run_scheduler: bool = True,
 ) -> FastAPI:
     settings = settings or load_settings()
     auth = Authenticator(settings)
@@ -83,7 +88,28 @@ def create_app(
         lambda **kw: remember_via_mcp(settings, **kw)
     )
 
-    app = FastAPI(title='Memory Manager', docs_url=None, redoc_url=None, openapi_url=None)
+    backup_service = backup or BackupService(
+        load_backup_settings(), graph, audit, settings.data_dir
+    )
+
+    @asynccontextmanager
+    async def lifespan(_: FastAPI):  # type: ignore[no-untyped-def]
+        task = None
+        if run_scheduler and backup_service.settings.enabled:
+            task = asyncio.create_task(backup_service.scheduler())
+        try:
+            yield
+        finally:
+            if task:
+                task.cancel()
+
+    app = FastAPI(
+        title='Memory Manager',
+        docs_url=None,
+        redoc_url=None,
+        openapi_url=None,
+        lifespan=lifespan,
+    )
     router = APIRouter()
     base = settings.base_path  # '' or '/<UI_SECRET_PATH>'
 
@@ -295,6 +321,23 @@ def create_app(
         return JSONResponse(
             data, headers={'Content-Disposition': f'attachment; filename="memory-export-{stamp}.json"'}
         )
+
+    # ---------------------------------------------------------------- backups
+
+    @router.get('/api/backup/status')
+    def api_backup_status() -> dict[str, Any]:
+        return backup_service.status()
+
+    @router.post('/api/backup/run')
+    def api_backup_run() -> JSONResponse:
+        s = backup_service.settings
+        if not s.enabled:
+            raise HTTPException(409, 'Backups are turned off (set BACKUP_ENABLED=true in .env)')
+        if s.config_problems:
+            raise HTTPException(409, '; '.join(s.config_problems))
+        if not backup_service.start_background('manual'):
+            raise HTTPException(409, 'A backup is already running')
+        return JSONResponse({'started': True}, status_code=202)
 
     # ---------------------------------------------------------------- write API
 

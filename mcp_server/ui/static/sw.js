@@ -4,7 +4,7 @@
  * touches /api or /auth: memories are always fetched live and are never stored by the
  * service worker, so nothing private is readable offline or after sign-out.
  */
-const VERSION = 'v3';
+const VERSION = 'v4';
 const CACHE = `memory-ui-${VERSION}`;
 const BASE = new URL('./', self.location).pathname; // '/' or '/<secret>/'
 const SHELL = [

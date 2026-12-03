@@ -1,0 +1,2 @@
+# Default backup folder (same disk as Docker: set BACKUP_DIR to another disk)
+backups/

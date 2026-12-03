@@ -37,6 +37,10 @@ class GraphStore:
         graph = self._db.select_graph(self._name)
         return graph.query(cypher, params or {}).result_set
 
+    def redis(self) -> Any:
+        """The underlying Redis connection (used by backups for BGSAVE)."""
+        return self._db.connection
+
     def ping(self) -> bool:
         try:
             self._db.select_graph(self._name).query('RETURN 1')

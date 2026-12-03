@@ -59,8 +59,20 @@ services:
       - GRAPHITI_GROUP_ID=${GRAPHITI_GROUP_ID:-personal}
       - FALKORDB_HOST=personal-memory
       - MCP_URL=http://personal-memory:8000
+      - BACKUP_ENABLED=${BACKUP_ENABLED:-false}
+      - BACKUP_ENCRYPT=${BACKUP_ENCRYPT:-true}
+      - BACKUP_PASSPHRASE=${BACKUP_PASSPHRASE:-}
+      - BACKUP_DAY=${BACKUP_DAY:-sun}
+      - BACKUP_TIME=${BACKUP_TIME:-03:00}
+      - BACKUP_REPLACE_PREVIOUS=${BACKUP_REPLACE_PREVIOUS:-false}
+      - BACKUP_KEEP=${BACKUP_KEEP:-8}
+      - TZ=${TZ:-Europe/London}
     volumes:
       - memory_ui_data:/data
+      # Weekly backups (docs/BACKUPS.md): the FalkorDB data, read-only, to copy dump.rdb from ...
+      - personal_memory_data:/falkordb-data:ro
+      # ... and the folder the backups are written to. Set BACKUP_DIR to a folder on another disk.
+      - ${BACKUP_DIR:-../backups}:/backups
     read_only: true
     tmpfs:
       - /tmp

@@ -172,6 +172,63 @@ async function route() {
 
 const reload = () => route();
 
+/* ------------------------------------------------------------------ backups */
+
+async function refreshBackupBanner() {
+  const banner = document.getElementById('backup-banner');
+  try {
+    const status = await api('/api/backup/status');
+    banner.replaceChildren(...status.alerts.map((a) => h('div', {}, `⚠ Backup: ${a.message}`)));
+    banner.hidden = status.alerts.length === 0;
+  } catch (e) {
+    banner.hidden = true;
+  }
+}
+setInterval(() => { if (state.authed) refreshBackupBanner(); }, 5 * 60 * 1000);
+
+function backupCard(b) {
+  if (!b) return null;
+  if (!b.enabled) {
+    return h('div', { class: 'card' }, h('strong', {}, 'Backups are off'),
+      h('div', { class: 'muted small' }, 'To back up weekly to another disk, set BACKUP_ENABLED=true, BACKUP_DIR and BACKUP_PASSPHRASE in .env and recreate the memory-ui container.'));
+  }
+  const ok = b.last_success;
+  const failed = b.last_attempt && !b.last_attempt.ok;
+  const button = h('button', { class: 'btn', disabled: !b.can_run }, b.running ? 'Backing up…' : 'Back up now');
+  button.addEventListener('click', () => runBackup(button));
+  return h('div', { class: `card${failed || b.alerts.length ? ' flagged' : ''}` },
+    h('div', {}, h('strong', {}, ok ? `Last backup ${fmt(ok.at)}` : 'No backup yet'),
+      ok ? h('span', { class: 'muted' }, ` · ${ok.file} · ${(ok.size / 1048576).toFixed(1)} MB`) : null),
+    ok ? h('div', { class: 'meta' }, `${ok.counts.notes} notes, ${ok.counts.facts} facts, ${ok.counts.entities} entities`) : null,
+    failed ? h('div', { class: 'meta' }, `Last attempt failed: ${b.last_attempt.error}`) : null,
+    h('div', { class: 'meta' }, `Next: ${fmt(b.next_run)} · ${b.schedule} · ${b.encrypted ? 'encrypted' : 'not encrypted'} · ${b.retention}`),
+    h('div', { class: 'row' }, button));
+}
+
+async function runBackup(button) {
+  button.disabled = true;
+  try {
+    await api('/api/backup/run', { method: 'POST' });
+  } catch (e) {
+    fail(e);
+    button.disabled = false;
+    return;
+  }
+  toast('Backup started');
+  button.textContent = 'Backing up…';
+  for (let i = 0; i < 200; i++) {
+    await new Promise((r) => setTimeout(r, 3000));
+    let status;
+    try { status = await api('/api/backup/status'); } catch (e) { return; }
+    if (!status.running) {
+      refreshBackupBanner();
+      toast(status.last_attempt && status.last_attempt.ok ? 'Backup finished' : 'Backup failed', !(status.last_attempt && status.last_attempt.ok));
+      if (state.authed && !parseHash().parts[0]) reload();
+      return;
+    }
+  }
+}
+
 /* ------------------------------------------------------------------ login / session */
 
 function showLogin(message) {
@@ -224,6 +281,7 @@ async function start() {
   }
   state.authed = true;
   topbar.hidden = false;
+  refreshBackupBanner();
   api('/api/review?days=7').then((r) => {
     const n = r.sensitive_notes.length + r.sensitive_facts.length;
     const badge = document.getElementById('review-badge');
@@ -407,7 +465,7 @@ async function editFact(f) {
 /* ------------------------------------------------------------------ views */
 
 async function viewOverview() {
-  const [stats, review] = await Promise.all([loadFilters(), api('/api/review?days=7')]);
+  const [stats, review, backup] = await Promise.all([loadFilters(), api('/api/review?days=7'), api('/api/backup/status').catch(() => null)]);
   const stat = (n, l, href) => h('a', { class: 'stat', href }, h('div', { class: 'n' }, n), h('div', { class: 'l' }, l));
   const flagged = review.sensitive_notes.length + review.sensitive_facts.length;
   return h('div', {},
@@ -427,6 +485,8 @@ async function viewOverview() {
     review.recent_count
       ? Object.entries(review.recent_by_agent).map(([agent, notes]) => h('div', {}, h('h3', {}, `${agent} (${notes.length})`), notes.slice(0, 4).map(noteCard)))
       : h('p', { class: 'muted' }, 'Nothing new this week.'),
+    h('h2', {}, 'Backups'),
+    backupCard(backup),
     h('h2', {}, 'Data'),
     h('div', { class: 'row' },
       h('a', { class: 'btn', href: 'api/export', download: '' }, 'Export everything (JSON)'),
@@ -669,7 +729,7 @@ async function viewAdd() {
 
 async function viewHistory() {
   const data = await api('/api/changes');
-  const label = { delete_note: 'Deleted note', delete_fact: 'Deleted fact', end_fact: 'Ended fact', restore_fact: 'Restored fact', rewrite_fact: 'Rewrote fact', remember: 'Added memory' };
+  const label = { delete_note: 'Deleted note', delete_fact: 'Deleted fact', end_fact: 'Ended fact', restore_fact: 'Restored fact', rewrite_fact: 'Rewrote fact', remember: 'Added memory', backup: 'Backup', backup_failed: 'Backup failed' };
   return h('div', {},
     h('h1', {}, 'Change history'),
     h('p', { class: 'muted' }, 'Changes made from this app. Deleted notes and facts are also saved as JSON files in the server\'s recovery folder (the ui data volume, "trash").'),
