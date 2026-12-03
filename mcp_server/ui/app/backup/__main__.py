@@ -82,7 +82,7 @@ def main(argv: list[str] | None = None) -> int:
     handler = {'run': cmd_run, 'verify': cmd_verify, 'restore': cmd_restore}[args.command]
     try:
         return handler(args)
-    except BackupError as exc:
+    except (BackupError, OSError) as exc:
         print(f'Error: {exc}', file=sys.stderr)
         return 1
 
