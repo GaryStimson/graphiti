@@ -1,0 +1,92 @@
+# Personal memory server for a home machine.
+#
+# Builds this fork (including the remember/recall tools) into the combined
+# FalkorDB + MCP image. Every port is bound to 127.0.0.1 only; expose the MCP
+# endpoint to the internet with Tailscale Funnel (see docs/HOME_SETUP.md).
+#
+#   cd mcp_server
+#   cp .env.home.example .env    # then fill it in
+#   docker compose -f docker/docker-compose-home.yml up -d --build
+services:
+  personal-memory:
+    image: personal-memory-mcp:local
+    build:
+      context: ..
+      dockerfile: docker/Dockerfile
+      args:
+        GRAPHITI_CORE_VERSION: ${GRAPHITI_CORE_VERSION:-0.30.2}
+    restart: unless-stopped
+    env_file:
+      - path: ../.env
+        required: true
+    environment:
+      - FALKORDB_PASSWORD=${FALKORDB_PASSWORD:-}
+      - BROWSER=${BROWSER:-1}
+      - SEMAPHORE_LIMIT=${SEMAPHORE_LIMIT:-5}
+    volumes:
+      # Edit categories in config/config-home.yaml and restart; no rebuild needed.
+      - ../config/config-home.yaml:/app/mcp/config/config.yaml:ro
+      - personal_memory_data:/var/lib/falkordb/data
+      - personal_memory_logs:/var/log/graphiti
+    ports:
+      - "127.0.0.1:${MCP_HOST_PORT:-8000}:8000"  # MCP server (Tailscale Funnel target; set MCP_HOST_PORT if 8000 is taken)
+      - "127.0.0.1:3000:3000"  # FalkorDB browser UI (local only; never funnel this)
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://localhost:8000/health"]
+      interval: 30s
+      timeout: 5s
+      retries: 5
+      start_period: 30s
+
+  # Memory Manager UI: browse, review and manage memories (see ui/README.md).
+  # Local only (127.0.0.1) and password protected. It reads the graph directly over the
+  # compose network and adds memories through the MCP server; it never holds the OpenAI key.
+  memory-ui:
+    image: personal-memory-ui:local
+    build:
+      context: ../ui
+    restart: unless-stopped
+    depends_on:
+      personal-memory:
+        condition: service_healthy
+    environment:
+      - UI_PASSWORD=${UI_PASSWORD:-}
+      - UI_ALLOWED_HOSTS=${UI_ALLOWED_HOSTS:-localhost,127.0.0.1}
+      - UI_TRUSTED_IP_HEADER=${UI_TRUSTED_IP_HEADER:-}
+      - UI_SECRET_PATH=${UI_SECRET_PATH:-}
+      - MCP_SECRET_PATH=${MCP_SECRET_PATH:-}
+      - FALKORDB_PASSWORD=${FALKORDB_PASSWORD:-}
+      - GRAPHITI_GROUP_ID=${GRAPHITI_GROUP_ID:-personal}
+      - FALKORDB_HOST=personal-memory
+      - MCP_URL=http://personal-memory:8000
+      - BACKUP_ENABLED=${BACKUP_ENABLED:-false}
+      - BACKUP_ENCRYPT=${BACKUP_ENCRYPT:-true}
+      - BACKUP_PASSPHRASE=${BACKUP_PASSPHRASE:-}
+      - BACKUP_DAY=${BACKUP_DAY:-sun}
+      - BACKUP_TIME=${BACKUP_TIME:-03:00}
+      - BACKUP_REPLACE_PREVIOUS=${BACKUP_REPLACE_PREVIOUS:-false}
+      - BACKUP_KEEP=${BACKUP_KEEP:-8}
+      - TZ=${TZ:-Europe/London}
+    volumes:
+      - memory_ui_data:/data
+      # Weekly backups (docs/BACKUPS.md): the FalkorDB data, read-only, to copy dump.rdb from ...
+      - personal_memory_data:/falkordb-data:ro
+      # ... and the folder the backups are written to. Set BACKUP_DIR to a folder on another disk.
+      - ${BACKUP_DIR:-../backups}:/backups
+    read_only: true
+    tmpfs:
+      - /tmp
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    ports:
+      - "127.0.0.1:${UI_HOST_PORT:-8200}:8200"
+
+volumes:
+  memory_ui_data:
+    name: memory_ui_data
+  personal_memory_data:
+    name: personal_memory_data
+  personal_memory_logs:
+    name: personal_memory_logs

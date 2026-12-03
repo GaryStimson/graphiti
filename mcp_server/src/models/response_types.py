@@ -86,3 +86,32 @@ class EpisodeEntitiesResponse(TypedDict):
     message: str
     nodes: list[NodeResult]
     edges: list[EdgeResult]
+
+
+class RecallResponse(TypedDict):
+    message: str
+    categories_searched: list[str]
+    facts: list[dict[str, Any]]
+
+
+class CategoryListResponse(TypedDict):
+    message: str
+    categories: list[dict[str, Any]]
+
+
+class RememberResponse(TypedDict):
+    message: str
+    note_id: str
+    title: str
+    parts: int
+    categories: list[str]
+
+
+class NoteResponse(TypedDict):
+    message: str
+    note: dict[str, Any]
+
+
+class NoteSearchResponse(TypedDict):
+    message: str
+    notes: list[dict[str, Any]]

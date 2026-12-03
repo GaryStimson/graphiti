@@ -28,16 +28,27 @@ from starlette.responses import JSONResponse
 from config.schema import GraphitiConfig, ServerConfig
 from models.response_types import (
     BuildCommunitiesResponse,
+    CategoryListResponse,
     CommunityResult,
     EpisodeEntitiesResponse,
     EpisodeSearchResponse,
     ErrorResponse,
     FactSearchResponse,
     NodeSearchResponse,
+    NoteResponse,
+    NoteSearchResponse,
+    RecallResponse,
+    RememberResponse,
     SagaSummaryResponse,
     StatusResponse,
     SuccessResponse,
     TripletResponse,
+)
+from services.category_service import (
+    CategoryTaxonomy,
+    encode_source_description,
+    parse_agent,
+    parse_categories,
 )
 from services.factories import (
     CrossEncoderFactory,
@@ -45,7 +56,28 @@ from services.factories import (
     EmbedderFactory,
     LLMClientFactory,
 )
+from services.notes_service import (
+    NoteRef,
+    assemble_note,
+    derive_title,
+    excerpt,
+    iso,
+    new_note_id,
+    note_summary,
+    note_tags,
+    parse_note_ref,
+    part_uuid,
+    rank_notes,
+    split_note,
+)
 from services.queue_service import QueueService
+from services.recall_service import (
+    QUERY_SOURCE,
+    EpisodeTags,
+    select_facts,
+    sort_history,
+)
+from utils.access import build_transport_security, mask_secret_path, mcp_endpoint_path
 from utils.formatting import format_fact_result, to_edge_result, to_node_result
 from utils.type_config import (
     build_edge_type_map,
@@ -135,6 +167,22 @@ config: GraphitiConfig
 
 # MCP server instructions
 GRAPHITI_MCP_INSTRUCTIONS = """
+This is the user's shared personal memory. Several AI agents read and write it, so it holds the
+latest facts about the user across every agent. Use it routinely:
+- Before answering anything personal, call recall with the topic (e.g. "mortgage renewal").
+  recall searches the topic and its related categories (a mortgage question also returns finance
+  and employment facts) and returns only facts that are true now, newest information winning.
+- Whenever the user shares a durable fact, preference, decision or change about themselves, call
+  remember with a short self-contained statement. Newer statements automatically supersede older
+  contradicting ones, so just state the new fact ("My salary is now X from October 2026").
+- Longer notes are fine in remember. Each recalled fact lists its source notes with an
+  excerpt; call get_note to read a note in full, and search_notes to find notes by keyword or
+  meaning.
+- Use fact_history to see how something changed over time, and list_categories to see the
+  available categories.
+
+The tools below expose the underlying Graphiti engine for advanced use.
+
 Graphiti is a memory service for AI agents built on a temporally-aware knowledge graph. It performs
 well with dynamic data such as user interactions, changing enterprise data, and external information.
 
@@ -183,6 +231,7 @@ mcp = MCPServer(
 # Global services
 graphiti_service: Optional['GraphitiService'] = None
 queue_service: QueueService | None = None
+category_taxonomy: CategoryTaxonomy = CategoryTaxonomy([])
 
 
 _group_drivers: dict[tuple[int, str], GraphDriver] = {}
@@ -533,6 +582,492 @@ async def add_memory(
         error_msg = str(e)
         logger.error(f'Error queuing episode: {error_msg}')
         return ErrorResponse(error=f'Error queuing episode: {error_msg}')
+
+
+def _owner_instructions(
+    categories: list[str],
+    title: str | None = None,
+    ref: NoteRef | None = None,
+    heading: str | None = None,
+) -> str:
+    """Extraction guidance that ties first-person statements to the memory owner."""
+    owner = config.graphiti.owner_name
+    lines = [f'This memory belongs to the categories: {", ".join(categories)}.']
+    if ref is not None and ref.parts > 1:
+        context = f'This is part {ref.part} of {ref.parts} of the note "{title}"'
+        lines.append(f'{context}, under the heading "{heading}".' if heading else f'{context}.')
+    if owner:
+        lines.append(
+            f'First-person references ("I", "me", "my", "the user") refer to {owner}. '
+            f'Always name that entity exactly "{owner}".'
+        )
+    lines.append(
+        'If the statement updates or replaces an earlier fact (a new amount, date, provider, '
+        'employer, address or preference), extract it as a fact that supersedes the old one.'
+    )
+    return ' '.join(lines)
+
+
+async def _load_episode_tags(
+    driver: GraphDriver, edges: list[EntityEdge]
+) -> dict[str, EpisodeTags]:
+    """Load the category and agent tags of the episodes behind the given facts."""
+    episode_uuids = sorted({uuid for edge in edges for uuid in (edge.episodes or [])})
+    if not episode_uuids:
+        return {}
+    episodes = await EpisodicNode.get_by_uuids(driver, episode_uuids)
+    return {episode.uuid: _episode_tags(episode) for episode in episodes}
+
+
+def _episode_tags(episode: EpisodicNode) -> EpisodeTags:
+    """Tags, note identity and content of an episode."""
+    agent = parse_agent(episode.source_description)
+    ref = parse_note_ref(episode.source_description)
+    return EpisodeTags(
+        categories=parse_categories(episode.source_description),
+        agents=[agent] if agent else [],
+        note_id=ref.note_id if ref else episode.uuid,
+        title=episode.name,
+        recorded_at=iso(episode.created_at),
+        content=episode.content,
+    )
+
+
+async def _recall_facts(
+    query: str,
+    categories: list[str] | None,
+    include_history: bool,
+    as_of: datetime,
+    max_facts: int,
+    expand_related: bool = True,
+    include_upcoming: bool = False,
+) -> tuple[list[dict[str, Any]], list[str]]:
+    """Search the query plus each relevant category and select the matching facts."""
+    assert graphiti_service is not None
+    client = await graphiti_service.get_client()
+    group_id = config.graphiti.group_id
+    driver = _driver_for_group(client, group_id)
+
+    strict = bool(categories)
+    base = category_taxonomy.normalize(categories) or category_taxonomy.infer(query)
+    wanted = category_taxonomy.expand(base) if expand_related else base
+
+    # Over-fetch: superseded facts are filtered out after the search.
+    per_search = max_facts * 3
+    searches: list[tuple[str, str]] = [(QUERY_SOURCE, query)]
+    searches.extend(
+        (category, f'{query} {category_taxonomy.search_hint(category)}') for category in wanted
+    )
+
+    # Sequential: FalkorDB group drivers share one connection.
+    hits: list[tuple[EntityEdge, str]] = []
+    for source, search_query in searches:
+        edges = await client.search(
+            group_ids=[group_id], query=search_query, num_results=per_search
+        )
+        hits.extend((edge, source) for edge in edges)
+
+    episode_tags = await _load_episode_tags(driver, [edge for edge, _ in hits])
+    facts = select_facts(
+        hits,
+        episode_tags,
+        categories=wanted,
+        strict_categories=strict,
+        include_history=include_history,
+        as_of=as_of,
+        limit=max_facts,
+        include_upcoming=include_upcoming,
+    )
+    return facts, wanted
+
+
+@mcp.tool()
+async def remember(
+    content: str,
+    categories: list[str] | None = None,
+    agent: str | None = None,
+    occurred_at: str | None = None,
+    title: str | None = None,
+) -> RememberResponse | ErrorResponse:
+    """Store a fact, note, decision or change about the user in shared memory.
+
+    Use this whenever the user tells you something durable about themselves. A short,
+    self-contained statement works best for a single fact. Longer notes (finances,
+    personal circumstances, plans) are fine too: the full text is kept and can be read
+    back with get_note, and long notes are split at headings and paragraphs so every
+    part is searched for facts. When something changes, just state the new fact; the
+    older contradicting fact is marked as superseded and its history is kept.
+
+    Processing happens in the background; facts are searchable after a few seconds
+    (longer for long notes).
+
+    Args:
+        content: The statement or note to remember, e.g. "My mortgage fixed rate ends in
+            March 2027 and the lender is Nationwide." Markdown headings are respected.
+        categories: Optional category names (see list_categories), e.g. ["property",
+            "finance"]. Inferred from the content when omitted.
+        agent: Name of the agent writing the memory (e.g. "claude", "grok", "openmaus").
+        occurred_at: Optional ISO-8601 time the content became true, when it differs
+            from now (e.g. "2026-09-01").
+        title: Optional short title. Defaults to the note's first heading or line.
+    """
+    global graphiti_service, queue_service
+
+    if graphiti_service is None or queue_service is None:
+        return ErrorResponse(error='Services not initialized')
+    if not content.strip():
+        return ErrorResponse(error='content must not be empty')
+
+    try:
+        parsed_occurred_at = parse_reference_time(occurred_at)
+    except ValueError as e:
+        return ErrorResponse(error=f'Invalid occurred_at: {e}')
+
+    try:
+        explicit = category_taxonomy.normalize(categories)
+        resolved = category_taxonomy.resolve(categories, content)
+        group_id = config.graphiti.group_id
+        note_title = title or derive_title(content) or f'{", ".join(resolved)} memory'
+        note_id = new_note_id()
+        parts = split_note(content, config.graphiti.note_part_chars)
+
+        # Without explicit categories, each part of a long note is categorized on its own
+        # text, so a section about a pension is not tagged with the note's cycling costs.
+        part_categories = [
+            explicit
+            or (
+                category_taxonomy.infer(f'{part.heading or ""}\n{part.text}')
+                if len(parts) > 1
+                else []
+            )
+            or resolved
+            for part in parts
+        ]
+        all_categories = list(dict.fromkeys(c for cats in part_categories for c in cats))
+
+        # Parts of one note are queued in order on the group's sequential queue, and
+        # each part is given the previous part as extraction context.
+        for index, (part, part_cats) in enumerate(
+            zip(parts, part_categories, strict=True), start=1
+        ):
+            ref = NoteRef(note_id=note_id, part=index, parts=len(parts))
+            await queue_service.add_episode(
+                group_id=group_id,
+                name=note_title,
+                content=part.text,
+                source_description=encode_source_description(
+                    part_cats, agent=agent, extra=note_tags(ref)
+                ),
+                episode_type=EpisodeType.text,
+                entity_types=graphiti_service.entity_types,
+                uuid=part_uuid(note_id, index),
+                reference_time=parsed_occurred_at,
+                edge_types=graphiti_service.edge_types,
+                edge_type_map=graphiti_service.edge_type_map,
+                previous_episode_uuids=[part_uuid(note_id, index - 1)] if index > 1 else None,
+                custom_extraction_instructions=_owner_instructions(
+                    part_cats, note_title, ref, part.heading
+                ),
+            )
+
+        return RememberResponse(
+            message=f'Memory queued under categories: {", ".join(all_categories)}',
+            note_id=note_id,
+            title=note_title,
+            parts=len(parts),
+            categories=all_categories,
+        )
+    except Exception as e:
+        error_msg = str(e)
+        logger.error(f'Error queuing memory: {error_msg}')
+        return ErrorResponse(error=f'Error queuing memory: {error_msg}')
+
+
+@mcp.tool()
+async def get_note(note_id: str) -> NoteResponse | ErrorResponse:
+    """Read a stored note in full.
+
+    Use this when a recalled fact or a search_notes result needs its full context.
+    Long notes that were split into parts are reassembled in order.
+
+    Args:
+        note_id: The note_id from remember, a recall fact's sources, or search_notes.
+            An episode UUID from the lower-level tools also works.
+    """
+    global graphiti_service
+
+    if graphiti_service is None:
+        return ErrorResponse(error='Graphiti service not initialized')
+
+    try:
+        client = await graphiti_service.get_client()
+        driver = _driver_for_group(client, config.graphiti.group_id)
+
+        # The ID is either a note ID (whose first part has a derived UUID) or the UUID
+        # of an episode, possibly one part of a longer note.
+        found = await EpisodicNode.get_by_uuids(driver, [note_id, part_uuid(note_id, 1)])
+        if not found:
+            return ErrorResponse(error=f'No note found with ID {note_id}')
+        first = found[0]
+        ref = parse_note_ref(first.source_description)
+        if ref is None:
+            episodes = [first]
+        else:
+            episodes = await EpisodicNode.get_by_uuids(
+                driver, [part_uuid(ref.note_id, i) for i in range(1, ref.parts + 1)]
+            )
+            if not episodes:
+                episodes = [first]
+
+        tags = _episode_tags(first)
+        numbered = [
+            ((parse_note_ref(e.source_description) or NoteRef(e.uuid, 1, 1)).part, e)
+            for e in episodes
+        ]
+        expected = ref.parts if ref else 1
+        missing = expected - len(numbered)
+        message = 'Note retrieved'
+        if missing > 0:
+            message += f' ({missing} of {expected} parts are still being processed or missing)'
+
+        return NoteResponse(
+            message=message,
+            note=note_summary(
+                note_id=tags.note_id or first.uuid,
+                title=first.name,
+                recorded_at=tags.recorded_at,
+                agent=tags.agents[0] if tags.agents else None,
+                categories=list(
+                    dict.fromkeys(c for _, e in numbered for c in _episode_tags(e).categories)
+                ),
+                parts=expected,
+                content=assemble_note([(part, e.content) for part, e in numbered]),
+            ),
+        )
+    except Exception as e:
+        error_msg = str(e)
+        logger.error(f'Error getting note: {error_msg}')
+        return ErrorResponse(error=f'Error getting note: {error_msg}')
+
+
+@mcp.tool()
+async def search_notes(
+    query: str,
+    categories: list[str] | None = None,
+    max_notes: int = 5,
+) -> NoteSearchResponse | ErrorResponse:
+    """Search the full text of stored notes by keyword and by meaning.
+
+    Keyword search runs over note text; meaning search finds facts semantically related
+    to the query and returns the notes they came from. Each result has an excerpt; call
+    get_note with its note_id to read it in full. Use recall instead when you need
+    current facts rather than the notes themselves.
+
+    Args:
+        query: What to look for, e.g. "pension contributions" or "why I chose a fixed rate".
+        categories: Optional categories to restrict results to.
+        max_notes: Maximum number of notes to return (default 5).
+    """
+    global graphiti_service
+
+    if graphiti_service is None:
+        return ErrorResponse(error='Graphiti service not initialized')
+    if max_notes <= 0:
+        return ErrorResponse(error='max_notes must be a positive integer')
+
+    try:
+        from graphiti_core.search.search_config import (
+            EdgeReranker,
+            EdgeSearchConfig,
+            EdgeSearchMethod,
+            EpisodeReranker,
+            EpisodeSearchConfig,
+            EpisodeSearchMethod,
+            SearchConfig,
+        )
+
+        client = await graphiti_service.get_client()
+        group_id = config.graphiti.group_id
+        driver = _driver_for_group(client, group_id)
+        wanted = set(category_taxonomy.normalize(categories))
+
+        per_search = max_notes * 4
+        results = await client.search_(
+            query=query,
+            config=SearchConfig(
+                episode_config=EpisodeSearchConfig(
+                    search_methods=[EpisodeSearchMethod.bm25], reranker=EpisodeReranker.rrf
+                ),
+                edge_config=EdgeSearchConfig(
+                    search_methods=[EdgeSearchMethod.cosine_similarity],
+                    reranker=EdgeReranker.rrf,
+                ),
+                limit=per_search,
+            ),
+            group_ids=[group_id],
+        )
+
+        episodes: dict[str, EpisodicNode] = {e.uuid: e for e in results.episodes}
+        keyword_uuids = [e.uuid for e in results.episodes]
+        meaning_uuids: list[str] = []
+        facts_by_episode: dict[str, list[str]] = {}
+        for edge in results.edges:
+            for episode_uuid in edge.episodes or []:
+                if episode_uuid not in meaning_uuids:
+                    meaning_uuids.append(episode_uuid)
+                facts_by_episode.setdefault(episode_uuid, []).append(edge.fact)
+        missing = [uuid for uuid in meaning_uuids if uuid not in episodes]
+        if missing:
+            episodes.update({e.uuid: e for e in await EpisodicNode.get_by_uuids(driver, missing)})
+
+        tags = {uuid: _episode_tags(episode) for uuid, episode in episodes.items()}
+
+        def note_key(uuid: str) -> str:
+            return tags[uuid].note_id or uuid
+
+        def allowed(uuid: str) -> bool:
+            return uuid in tags and (not wanted or bool(wanted & set(tags[uuid].categories)))
+
+        keyword_notes = list(dict.fromkeys(note_key(u) for u in keyword_uuids if allowed(u)))
+        meaning_notes = list(dict.fromkeys(note_key(u) for u in meaning_uuids if allowed(u)))
+
+        notes = []
+        for key in rank_notes([keyword_notes, meaning_notes])[:max_notes]:
+            part_uuids = [
+                u for u in [*keyword_uuids, *meaning_uuids] if allowed(u) and note_key(u) == key
+            ]
+            best = tags[part_uuids[0]]
+            ref = parse_note_ref(episodes[part_uuids[0]].source_description)
+            related = [f for u in part_uuids for f in facts_by_episode.get(u, [])]
+            notes.append(
+                note_summary(
+                    note_id=key,
+                    title=best.title or '',
+                    recorded_at=best.recorded_at,
+                    agent=best.agents[0] if best.agents else None,
+                    categories=best.categories,
+                    parts=ref.parts if ref else 1,
+                    matched=[
+                        label
+                        for label, ranked in (
+                            ('keyword', keyword_notes),
+                            ('meaning', meaning_notes),
+                        )
+                        if key in ranked
+                    ],
+                    excerpt=excerpt(best.content or '', query),
+                    related_facts=list(dict.fromkeys(related))[:3],
+                )
+            )
+
+        message = f'Found {len(notes)} notes' if notes else 'No matching notes found'
+        return NoteSearchResponse(message=message, notes=notes)
+    except Exception as e:
+        error_msg = str(e)
+        logger.error(f'Error searching notes: {error_msg}')
+        return ErrorResponse(error=f'Error searching notes: {error_msg}')
+
+
+@mcp.tool()
+async def recall(
+    query: str,
+    categories: list[str] | None = None,
+    max_facts: int = 20,
+    include_history: bool = False,
+    as_of: str | None = None,
+) -> RecallResponse | ErrorResponse:
+    """Retrieve what is known about the user for a topic, across related categories.
+
+    Call this before answering anything personal. The topic is searched directly and
+    within each relevant category plus its related categories, so a question about a
+    mortgage also returns finance and employment facts. Facts that are true now and
+    upcoming ones (plans, future dates; status "not_yet_valid") are returned; superseded
+    facts only when include_history is set.
+
+    Args:
+        query: The topic or question, e.g. "mortgage renewal options".
+        categories: Optional categories to restrict results to (related categories are
+            added automatically). Inferred from the query when omitted, in which case
+            direct matches outside those categories are still returned.
+        max_facts: Maximum number of facts to return (default 20).
+        include_history: Also return superseded facts, marked with status "superseded".
+        as_of: Optional ISO-8601 time to recall what was true at that moment.
+    """
+    global graphiti_service
+
+    if graphiti_service is None:
+        return ErrorResponse(error='Graphiti service not initialized')
+    if max_facts <= 0:
+        return ErrorResponse(error='max_facts must be a positive integer')
+
+    try:
+        point_in_time = parse_reference_time(as_of) or datetime.now(timezone.utc)
+    except ValueError as e:
+        return ErrorResponse(error=f'Invalid as_of: {e}')
+
+    try:
+        # Upcoming facts (plans, future dates) are relevant now; a past as_of excludes them.
+        facts, searched = await _recall_facts(
+            query,
+            categories,
+            include_history,
+            point_in_time,
+            max_facts,
+            include_upcoming=as_of is None,
+        )
+        message = f'Found {len(facts)} facts' if facts else 'No relevant facts found'
+        return RecallResponse(message=message, categories_searched=searched, facts=facts)
+    except Exception as e:
+        error_msg = str(e)
+        logger.error(f'Error recalling memories: {error_msg}')
+        return ErrorResponse(error=f'Error recalling memories: {error_msg}')
+
+
+@mcp.tool()
+async def fact_history(
+    query: str,
+    categories: list[str] | None = None,
+    max_facts: int = 30,
+) -> RecallResponse | ErrorResponse:
+    """Show how facts about a topic changed over time, oldest first.
+
+    Returns current and superseded facts with their valid_at / invalid_at dates, so you
+    can see for example the previous and current salary or mortgage rate.
+
+    Args:
+        query: The topic, e.g. "salary" or "mortgage rate".
+        categories: Optional categories to restrict results to (related categories are
+            not added).
+        max_facts: Maximum number of facts to return (default 30).
+    """
+    global graphiti_service
+
+    if graphiti_service is None:
+        return ErrorResponse(error='Graphiti service not initialized')
+    if max_facts <= 0:
+        return ErrorResponse(error='max_facts must be a positive integer')
+
+    try:
+        facts, searched = await _recall_facts(
+            query, categories, True, datetime.now(timezone.utc), max_facts, expand_related=False
+        )
+        message = f'Found {len(facts)} facts' if facts else 'No relevant facts found'
+        return RecallResponse(
+            message=message, categories_searched=searched, facts=sort_history(facts)
+        )
+    except Exception as e:
+        error_msg = str(e)
+        logger.error(f'Error getting fact history: {error_msg}')
+        return ErrorResponse(error=f'Error getting fact history: {error_msg}')
+
+
+@mcp.tool()
+async def list_categories() -> CategoryListResponse:
+    """List the memory categories, their keywords and which categories are recalled together."""
+    return CategoryListResponse(
+        message=f'{len(category_taxonomy.categories)} categories configured',
+        categories=category_taxonomy.describe(),
+    )
 
 
 @mcp.tool()
@@ -1183,7 +1718,7 @@ async def health_check(request) -> JSONResponse:
 
 async def initialize_server() -> ServerConfig:
     """Parse CLI arguments and initialize the Graphiti server configuration."""
-    global config, graphiti_service, queue_service, graphiti_client, semaphore
+    global config, graphiti_service, queue_service, graphiti_client, semaphore, category_taxonomy
 
     parser = argparse.ArgumentParser(
         description='Run the Graphiti MCP server with YAML configuration support'
@@ -1305,6 +1840,9 @@ async def initialize_server() -> ServerConfig:
         await clear_data(client.driver)
         logger.info('All graphs destroyed')
 
+    category_taxonomy = CategoryTaxonomy(config.graphiti.categories)
+    logger.info(f'  - Categories: {", ".join(category_taxonomy.categories) or "none"}')
+
     # Initialize services
     graphiti_service = GraphitiService(config, SEMAPHORE_LIMIT)
     queue_service = QueueService()
@@ -1328,6 +1866,8 @@ async def run_mcp_server():
 
     # Run the server with configured transport
     logger.info(f'Starting MCP server with transport: {mcp_config.transport}')
+    if mcp_config.secret_path and mcp_config.transport == 'sse':
+        raise ValueError('secret_path is only supported with the http transport')
     if mcp_config.transport == 'stdio':
         await mcp.run_stdio_async()
     elif mcp_config.transport == 'sse':
@@ -1337,26 +1877,39 @@ async def run_mcp_server():
     elif mcp_config.transport == 'http':
         # Use localhost for display if binding to 0.0.0.0
         display_host = 'localhost' if mcp_config.host == '0.0.0.0' else mcp_config.host
+        endpoint_path = mcp_endpoint_path(mcp_config.secret_path)
         logger.info(
             f'Running MCP server with streamable HTTP transport on {mcp_config.host}:{mcp_config.port}'
         )
         logger.info('=' * 60)
         logger.info('MCP Server Access Information:')
         logger.info(f'  Base URL: http://{display_host}:{mcp_config.port}/')
-        logger.info(f'  MCP Endpoint: http://{display_host}:{mcp_config.port}/mcp/')
+        logger.info(
+            f'  MCP Endpoint: http://{display_host}:{mcp_config.port}'
+            f'{mask_secret_path(endpoint_path, mcp_config.secret_path)}/'
+        )
         logger.info('  Transport: HTTP (streamable)')
+        if mcp_config.secret_path:
+            logger.info('  Secret path: enabled (full URL not logged)')
+        else:
+            logger.warning('  Secret path: DISABLED - set MCP_SECRET_PATH before exposing publicly')
 
         # Show FalkorDB Browser UI access if enabled
         if os.environ.get('BROWSER', '1') == '1':
             logger.info(f'  FalkorDB Browser UI: http://{display_host}:3000/')
 
         logger.info('=' * 60)
-        logger.info('For MCP clients, connect to the /mcp/ endpoint above')
+        logger.info('For MCP clients, connect to the MCP endpoint above')
 
         # Configure uvicorn logging to match our format
         configure_uvicorn_logging()
 
-        await mcp.run_streamable_http_async(host=mcp_config.host, port=mcp_config.port)
+        await mcp.run_streamable_http_async(
+            host=mcp_config.host,
+            port=mcp_config.port,
+            streamable_http_path=endpoint_path,
+            transport_security=build_transport_security(mcp_config.allowed_hosts),
+        )
     else:
         raise ValueError(
             f'Unsupported transport: {mcp_config.transport}. Use "sse", "stdio", or "http"'
